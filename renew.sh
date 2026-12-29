@@ -50,9 +50,8 @@ fi
 
 # Add a cronjob for auto renewal. The script is run once a week on Sunday at 00:00
 if ! grep -q "$LOCALDIR/$LOCALSCRIPT" /var/spool/cron/crontabs/root; then
-  kill -sighup "$(pidof crond)" 2>/dev/null
   echo "0    0    *   *   0   /bin/sh $LOCALDIR/$LOCALSCRIPT" >> /var/spool/cron/crontabs/root
-  crond
+  echo root > /var/spool/cron/crontabs/cron.update  # have the running crond reload
 fi
 
 # Check issuer and expiration date of existing cert
