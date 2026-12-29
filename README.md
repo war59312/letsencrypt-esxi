@@ -69,11 +69,30 @@ $ cat /var/log/syslog.log | grep w2c
 
 ### Configuration
 
-To customize certificate renewal, copy the example configuration file and edit it:
+To customize certificate renewal, copy the example configuration file to a datastore and edit it. Files created in `/opt/w2c-letsencrypt` do not survive a reboot. Replace `datastore1` with the name of your datastore:
 
 ```bash
-cp /opt/w2c-letsencrypt/renew.cfg.example /opt/w2c-letsencrypt/renew.cfg
-vi /opt/w2c-letsencrypt/renew.cfg
+mkdir -p /vmfs/volumes/datastore1/w2c-letsencrypt
+cp /opt/w2c-letsencrypt/renew.cfg.example /vmfs/volumes/datastore1/w2c-letsencrypt/renew.cfg
+chmod 600 /vmfs/volumes/datastore1/w2c-letsencrypt/renew.cfg
+vi /vmfs/volumes/datastore1/w2c-letsencrypt/renew.cfg
+```
+
+Then tell the script where to find it. This ESXi setting is persistent:
+
+```bash
+esxcli system settings advanced add -o W2CConfig -t string -d "Path to renew.cfg of w2c-letsencrypt" -s ""
+esxcli system settings advanced set -o /UserVars/W2CConfig -s /vmfs/volumes/datastore1/w2c-letsencrypt/renew.cfg
+```
+
+Alternatively, set the environment variable `W2C_CONFIG`. If neither is set, `renew.cfg` next to `renew.sh` is used.
+
+**Note:** `renew.cfg` may contain API credentials. Anyone with access to the datastore can read them.
+
+To test your settings, request a certificate from the Let's Encrypt staging environment. This does not change the installed certificate or the crontab:
+
+```bash
+/opt/w2c-letsencrypt/renew.sh --staging
 ```
 
 Most options can be set in `renew.cfg`. See [`renew.cfg.example`](renew.cfg.example) for all available settings and DNS provider variables.

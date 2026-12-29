@@ -70,7 +70,9 @@ if [ "$COMMAND" = "add" ] || [ "$COMMAND" = "rm" ]; then
 fi
 
 # Load configuration from renew.cfg
-if [ -r "$LOCALDIR/renew.cfg" ]; then
+if [ -r "$W2C_CONFIG" ]; then
+    . "$W2C_CONFIG"
+elif [ -r "$LOCALDIR/renew.cfg" ]; then
     . "$LOCALDIR/renew.cfg"
 elif [ -r "$DNSAPIDIR/../renew.cfg" ]; then
     . "$DNSAPIDIR/../renew.cfg"
@@ -106,7 +108,7 @@ dns_log_error() {
 }
 
 dns_log_debug "DNS_PROVIDER is '$DNS_PROVIDER'"
-dns_log_debug "CF_API_TOKEN is '$CF_API_TOKEN'"
+dns_log_debug "CF_API_TOKEN is ${CF_API_TOKEN:+set}"
 
 # Validation functions
 dns_validate_domain() {
@@ -175,143 +177,21 @@ dns_get_zone() {
     return 1
 }
 
-# BusyBox-only HTTP GET utility
-dns_http_get() {
-    url="$1"
-    headers="$2"
-    timeout="${3:-$DEFAULT_DNS_TIMEOUT}"
-    max_redirects="${4:-5}"
-
-    # Ensure timeout is a bare integer (BusyBox compatible)
-    timeout="$(echo "$timeout" | sed 's/[a-zA-Z]//g')"
-
-    dns_log_debug "HTTP GET: $url (timeout: ${timeout}s)"
-
-    if ! which wget >/dev/null 2>&1; then
-        dns_log_error "No HTTP client available (wget required)"
-        return 127
-    fi
-
-    set -- -qO- --no-check-certificate
-    if [ -n "$headers" ]; then
-        OLD_IFS="$IFS"
-        IFS='
-'
-        for header in $headers; do
-            set -- "$@" --header="$header"
-        done
-        IFS="$OLD_IFS"
-    fi
-    set -- "$@" "$url"
-    if [ "${DEBUG:-0}" = "1" ]; then
-        echo "[DNS-DEBUG] $(date '+%Y-%m-%d %H:%M:%S') Final wget command: wget $*" >&2
-    fi
-    if which timeout >/dev/null 2>&1; then
-        response=$(timeout -t $timeout wget "$@" 2>&1)
-        if [ "${DEBUG:-0}" = "1" ]; then
-            echo "[DNS-DEBUG] $(date '+%Y-%m-%d %H:%M:%S') Raw HTTP GET response:" >&2
-            echo "$response" >&2
-        fi
-        exit_code=$?
-        if [ $exit_code -eq 124 ]; then
-            dns_log_error "wget timed out after ${timeout}s"
-            return 124
-        fi
-    else
-        response=$(wget "$@" 2>&1)
-        if [ "${DEBUG:-0}" = "1" ]; then
-            echo "[DNS-DEBUG] $(date '+%Y-%m-%d %H:%M:%S') Raw HTTP GET response:" >&2
-            echo "$response" >&2
-        fi
-        exit_code=$?
-    fi
-    if [ $exit_code -eq 0 ]; then
-        dns_log_debug "HTTP GET response: $response"
-        echo "$response"
-        return 0
-    else
-        dns_log_debug "wget failed with exit code $exit_code: $response"
-        return $exit_code
-    fi
+# HTTP helpers. Python is used because BusyBox wget can neither verify certificates nor send DELETE.
+# Headers and data go through the environment so that credentials don't show up in the process list.
+dns_http_request() {
+    DNS_HTTP_HEADERS="$3" DNS_HTTP_DATA="$4" DNS_CA_FILE="$DNSAPIDIR/../ca-certificates.crt" \
+        python3 "$DNSAPIDIR/http_request.py" "$1" "$2" "${5:-$DEFAULT_DNS_TIMEOUT}"
 }
 
-# BusyBox-only HTTP POST utility (not supported)
-dns_http_post() {
-    url="$1"
-    data="$2"
-    headers="$3"
-    timeout="${4:-$DEFAULT_DNS_TIMEOUT}"
+# Usage: dns_http_get <url> <headers> [timeout]
+dns_http_get() { dns_http_request GET "$1" "$2" "" "$3"; }
 
-    # Ensure timeout is a bare integer (BusyBox compatible)
-    timeout="$(echo "$timeout" | sed 's/[a-zA-Z]//g')"
+# Usage: dns_http_post <url> <data> <headers> [timeout]
+dns_http_post() { dns_http_request POST "$1" "$3" "$2" "$4"; }
 
-    dns_log_debug "HTTP POST: $url (timeout: ${timeout}s)"
-
-    if ! which wget >/dev/null 2>&1; then
-        dns_log_error "No HTTP client available (wget required)"
-        return 127
-    fi
-
-    # Compact JSON data: remove all newlines, carriage returns, tabs, and literal \n, \t; collapse spaces
-    compact_data=$(echo "$data" \
-        | sed 's/\\n//g; s/\\t//g' \
-        | sed 's/[\r\n\t]//g' \
-        | sed 's/  */ /g')
-
-    set -- -qO- --no-check-certificate --post-data="$compact_data"
-    if [ -n "$headers" ]; then
-        OLD_IFS="$IFS"
-        IFS='
-'
-        for header in $headers; do
-            set -- "$@" --header="$header"
-        done
-        IFS="$OLD_IFS"
-    fi
-    set -- "$@" "$url"
-    if [ "${DEBUG:-0}" = "1" ]; then
-        echo "[DNS-DEBUG] $(date '+%Y-%m-%d %H:%M:%S') Final wget POST command: wget $*" >&2
-    fi
-    if which timeout >/dev/null 2>&1; then
-        response=$(timeout -t $timeout wget "$@" 2>&1)
-        if [ "${DEBUG:-0}" = "1" ]; then
-            echo "[DNS-DEBUG] $(date '+%Y-%m-%d %H:%M:%S') Raw HTTP POST response:" >&2
-            echo "$response" >&2
-        fi
-        exit_code=$?
-        if [ $exit_code -eq 124 ]; then
-            dns_log_error "wget timed out after ${timeout}s"
-            return 124
-        fi
-    else
-        response=$(wget "$@" 2>&1)
-        if [ "${DEBUG:-0}" = "1" ]; then
-            echo "[DNS-DEBUG] $(date '+%Y-%m-%d %H:%M:%S') Raw HTTP POST response:" >&2
-            echo "$response" >&2
-        fi
-        exit_code=$?
-    fi
-    if [ $exit_code -eq 0 ]; then
-        dns_log_debug "HTTP POST response: $response"
-        echo "$response"
-        return 0
-    else
-        dns_log_debug "wget POST failed with exit code $exit_code: $response"
-        return $exit_code
-    fi
-}
-
-dns_http_delete() {
-    url="$1"
-    headers="$2"
-    timeout="${3:-$DEFAULT_DNS_TIMEOUT}"
-
-    dns_log_debug "HTTP DELETE: $url (timeout: ${timeout}s)"
-
-    # DELETE not supported with wget
-    dns_log_warn "DELETE method not supported with wget, record may not be cleaned up"
-    return 1
-}
+# Usage: dns_http_delete <url> <headers> [timeout]
+dns_http_delete() { dns_http_request DELETE "$1" "$2" "" "$3"; }
 
 # URL encoding utility (ESXi-compatible)
 dns_url_encode() {
@@ -598,7 +478,9 @@ dns_query_resolver() {
         result=$(dig @"$resolver" TXT "_acme-challenge.$domain" +short +timeout=5 +tries=1 2>/dev/null | sed 's/"//g' | head -1)
     elif which nslookup >/dev/null 2>&1; then
         # nslookup with timeout (ESXi compatible)
-        result=$(timeout 10 nslookup -type=TXT "_acme-challenge.$domain" "$resolver" 2>/dev/null | grep -o '"[^\"]*"' | sed 's/"//g' | head -1)
+        # Older BusyBox versions need "timeout -t SECS", newer ones "timeout SECS"
+        if timeout -t 1 true 2>/dev/null; then limit="timeout -t 10"; else limit="timeout 10"; fi
+        result=$($limit nslookup -type=TXT "_acme-challenge.$domain" "$resolver" 2>/dev/null | grep -o '"[^\"]*"' | sed 's/"//g' | head -1)
     else
         dns_log_error "No DNS query tool available (dig or nslookup)"
         return 1
@@ -819,15 +701,7 @@ dns_cmd_add() {
     if [ $add_exit_code -eq 0 ]; then
         dns_log_info "DNS record added successfully"
 
-        # Wait for propagation if configured
-        if [ "${DNS_PROPAGATION_WAIT:-0}" -gt 0 ]; then
-            dns_log_info "Waiting ${DNS_PROPAGATION_WAIT}s for DNS propagation..."
-            if dns_check_propagation "$domain" "$txt_value" "$DNS_PROPAGATION_WAIT"; then
-                dns_log_info "DNS propagation verified"
-            else
-                dns_log_warn "DNS propagation could not be verified, but record was added"
-            fi
-        fi
+        # acme_tiny.py waits DNS_PROPAGATION_WAIT seconds after this returns
 
         return 0
     else

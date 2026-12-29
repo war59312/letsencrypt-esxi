@@ -24,9 +24,39 @@ CHALLENGE_TYPE="http-01"
 DNS_PROVIDER=""
 DNS_PROPAGATION_WAIT=30
 
-# Load user configuration (if available)
-if [ -r "$LOCALDIR/renew.cfg" ]; then
-  . "$LOCALDIR/renew.cfg"
+log() {
+   echo "$@"
+   logger -p daemon.info -t "$0" "$@"
+}
+
+# Load user configuration (if available). The first one that is set wins:
+#   1. W2C_CONFIG environment variable
+#   2. ESXi advanced setting /UserVars/W2CConfig (see README)
+#   3. renew.cfg next to this script
+if [ -z "$W2C_CONFIG" ]; then
+  W2C_CONFIG=$(esxcfg-advcfg -q -g /UserVars/W2CConfig 2>/dev/null) || W2C_CONFIG=""
+fi
+if [ -n "$W2C_CONFIG" ] && [ ! -r "$W2C_CONFIG" ]; then
+  # Don't silently fall back to HTTP-01, e.g. when the datastore is not mounted
+  log "Error: Configured file ${W2C_CONFIG} is not readable."
+  exit 1
+fi
+[ -z "$W2C_CONFIG" ] && W2C_CONFIG="$LOCALDIR/renew.cfg"
+if [ -r "$W2C_CONFIG" ]; then
+  CONFIG_DIR=$(dirname "$(readlink -f "$W2C_CONFIG")")
+  export W2C_CONFIG CONFIG_DIR
+  . "$W2C_CONFIG"
+fi
+
+# --staging: get an untrusted test certificate. Never touches the ESXi certificate or crontab.
+STAGING=0
+if [ "$1" = "--staging" ]; then
+  STAGING=1
+  DIRECTORY_URL="https://acme-staging-v02.api.letsencrypt.org/directory"
+  ACCOUNTKEY="staging_account.key"
+  KEY="staging.key"
+  CSR="staging.csr"
+  CRT="staging.crt"
 fi
 
 # Export configuration variables
@@ -34,11 +64,6 @@ export CHALLENGE_TYPE DNS_PROVIDER DNS_PROPAGATION_WAIT \
   CF_API_TOKEN CF_API_KEY CF_EMAIL \
   DIRECTORY_URL CONTACT_EMAIL \
   ACCOUNTKEY KEY CSR CRT VMWARE_CRT VMWARE_KEY SSL_CERT_FILE
-
-log() {
-   echo "$@"
-   logger -p daemon.info -t "$0" "$@"
-}
 
 log "Starting certificate renewal.";
 
@@ -49,13 +74,13 @@ if [ -z "$DOMAIN" ] || [ "$DOMAIN" = "${DOMAIN/.}" ]; then
 fi
 
 # Add a cronjob for auto renewal. The script is run once a week on Sunday at 00:00
-if ! grep -q "$LOCALDIR/$LOCALSCRIPT" /var/spool/cron/crontabs/root; then
+if [ "$STAGING" = 0 ] && ! grep -q "$LOCALDIR/$LOCALSCRIPT" /var/spool/cron/crontabs/root; then
   echo "0    0    *   *   0   /bin/sh $LOCALDIR/$LOCALSCRIPT" >> /var/spool/cron/crontabs/root
   echo root > /var/spool/cron/crontabs/cron.update  # have the running crond reload
 fi
 
 # Check issuer and expiration date of existing cert
-if [ -e "$VMWARE_CRT" ]; then
+if [ "$STAGING" = 0 ] && [ -e "$VMWARE_CRT" ]; then
   # If the cert is issued for a different hostname, request a new one
   SAN=$(openssl x509 -in "$VMWARE_CRT" -text -noout | grep DNS: | sed 's/DNS://g' | xargs)
   if [ "$SAN" != "$DOMAIN" ] ; then
@@ -115,7 +140,7 @@ trap cleanup_firewall EXIT INT TERM
 
 # Helper to enable outbound ACME firewall rule and store state
 enable_httpclient_firewall() {
-  httpclient_enabled=$(esxcli network firewall ruleset list | grep "httpClient" | awk '{print $NF}')
+  httpclient_enabled=$(esxcli network firewall ruleset list | awk '$1 == "httpClient" {print $2}')
   ORIGINAL_HTTPCLIENT_STATE="$httpclient_enabled"
   if [ "$httpclient_enabled" = "false" ]; then
     esxcli network firewall ruleset set -e true -r httpClient
@@ -136,8 +161,8 @@ if [ "$CHALLENGE_TYPE" = "http-01" ]; then
   # Firewall management for HTTP-01 (needs inbound access on port 80/443)
   log "Configuring firewall for HTTP-01 challenge..."
   firewall_enabled=$(esxcli network firewall get | grep "Enabled:" | awk '{print $NF}')
-  webaccess_enabled=$(esxcli network firewall ruleset list | grep "webAccess" | awk '{print $NF}')
-  vsphere_enabled=$(esxcli network firewall ruleset list | grep "vSphereClient" | awk '{print $NF}')
+  webaccess_enabled=$(esxcli network firewall ruleset list | awk '$1 == "webAccess" {print $2}')
+  vsphere_enabled=$(esxcli network firewall ruleset list | awk '$1 == "vSphereClient" {print $2}')
   # Store original states for restoration
   ORIGINAL_FIREWALL_STATE="$firewall_enabled"
   ORIGINAL_WEBACCESS_STATE="$webaccess_enabled"
@@ -161,6 +186,10 @@ elif [ "$CHALLENGE_TYPE" = "dns-01" ]; then
   # Validate DNS provider configuration for DNS-01 challenge
   if [ -z "$DNS_PROVIDER" ]; then
     log "Error: DNS_PROVIDER must be set for dns-01 challenge"
+    exit 1
+  fi
+  if [ "$DNS_PROVIDER" = "cloudflare" ] && [ -z "$CF_API_TOKEN" ] && [ -z "$CF_API_KEY" ]; then
+    log "Error: CF_API_TOKEN is empty in ${W2C_CONFIG:-renew.cfg}"
     exit 1
   fi
   # Prevent automated renewal with manual DNS provider
@@ -189,6 +218,16 @@ elif [ "$CHALLENGE_TYPE" = "dns-01" ]; then
   log "Using DNS provider: $DNS_PROVIDER"
 fi
 
+# Create the account key (once), a fresh certificate key and the CSR
+(
+  umask 077
+  [ -r "$ACCOUNTKEY" ] || openssl genrsa 4096 > "$ACCOUNTKEY"
+  rm -f "$KEY"
+  openssl genrsa -out "$KEY" 4096
+)
+openssl req -new -sha256 -key "$KEY" -subj "/CN=$DOMAIN" -config "./openssl.cnf" > "$CSR"
+chmod 0400 "$ACCOUNTKEY" "$KEY"
+
 # Cert Request (consolidated)
 acme_args="--account-key \"$ACCOUNTKEY\" --csr \"$CSR\" --directory-url \"$DIRECTORY_URL\" --challenge-type \"$CHALLENGE_TYPE\""
 if [ "$CHALLENGE_TYPE" = "http-01" ]; then
@@ -196,6 +235,18 @@ if [ "$CHALLENGE_TYPE" = "http-01" ]; then
 fi
 CERT=$(eval python ./acme_tiny.py $acme_args 2>acme_error.log)
 [ "$CHALLENGE_TYPE" = "http-01" ] && [ -n "$HTTP_SERVER_PID" ] && kill -9 "$HTTP_SERVER_PID"
+
+cat acme_error.log >&2
+
+if [ "$STAGING" = 1 ]; then
+  if [ -n "$CERT" ]; then
+    echo "$CERT" > "$CRT"
+    log "Staging test PASSED. Test certificate: $LOCALDIR/$CRT (not installed)"
+    exit 0
+  fi
+  log "Staging test FAILED. Details: $LOCALDIR/acme_error.log"
+  exit 1
+fi
 
 # If an error occurred during certificate issuance, $CERT will be empty
 if [ -n "$CERT" ] ; then

@@ -176,14 +176,18 @@ def get_crt(account_key, csr, acme_dir, log=LOGGER, CA=DEFAULT_CA, disable_check
             wait_time = int(os.getenv('DNS_PROPAGATION_WAIT', '30'))
             time.sleep(wait_time)
         # say the challenge is done
-        _send_signed_request(challenge['url'], {}, "Error submitting challenges: {0}".format(domain))
-        authorization = _poll_until_not(auth_url, ["pending"], "Error checking challenge status for {0}".format(domain))
-        # cleanup
-        if challenge_type == "http-01":
-            os.remove(wellknown_path)
-        elif challenge_type == "dns-01":
-            log.info("Cleaning up DNS challenge for {0}...".format(domain))
-            _execute_dns_api("rm", domain, token, keyauthorization)
+        try:
+            _send_signed_request(challenge['url'], {}, "Error submitting challenges: {0}".format(domain))
+            authorization = _poll_until_not(auth_url, ["pending"], "Error checking challenge status for {0}".format(domain))
+        finally: # clean up even if validation errored
+            if challenge_type == "http-01":
+                os.remove(wellknown_path)
+            elif challenge_type == "dns-01":
+                log.info("Cleaning up DNS challenge for {0}...".format(domain))
+                try:
+                    _execute_dns_api("rm", domain, token, keyauthorization)
+                except IOError as e: # a leftover TXT record must not cost us the certificate
+                    log.warning("WARNING: TXT record was not removed: {0}".format(e))
         if authorization['status'] != "valid":
             raise ValueError("Challenge did not pass for {0}: {1}".format(domain, authorization))
         log.info("{0} verified!".format(domain))

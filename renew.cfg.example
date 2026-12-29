@@ -1,7 +1,8 @@
 # Let's Encrypt ESXi Configuration Template
 #
 # USAGE:
-# 1. Copy this file: cp renew.cfg.example renew.cfg
+# 1. Copy this file to a datastore and point ESXi to it (see "Configuration" in README.md).
+#    Files created in /opt/w2c-letsencrypt do not survive a reboot.
 # 2. Edit renew.cfg and uncomment/configure settings as needed
 # 3. For HTTP-01 (default): No configuration required - works out of the box
 # 4. For DNS-01: Uncomment CHALLENGE_TYPE, DNS_PROVIDER, and provider credentials
@@ -40,8 +41,7 @@
 #    provider like cloudflare, route53, gcloud, azure, etc.
 
 # DNS challenge settings
-#DNS_PROPAGATION_WAIT=120        # Seconds to wait for DNS propagation
-#DNS_PROPAGATION_CHECK=1         # Enable active DNS propagation checking (1) or use fixed wait (0)
+#DNS_PROPAGATION_WAIT=30         # Seconds to wait for DNS propagation
 #DNS_TIMEOUT=30                  # API request timeout in seconds
 #MAX_RETRIES=3                   # Maximum retry attempts for failed API calls
 #RETRY_DELAY=5                   # Base delay between retries (exponential backoff)
@@ -52,7 +52,8 @@
 # Uncomment and configure the provider you want to use
 
 # Cloudflare
-# Create an API token at https://dash.cloudflare.com/profile/api-tokens with Zone:Edit permissions
+# Create an API token at https://dash.cloudflare.com/profile/api-tokens with the permissions
+# Zone > DNS > Edit and Zone > Zone > Read, limited to the zone of your domain
 #CF_API_TOKEN="your-cloudflare-api-token"
 
 # OR use Global API Key (legacy method)
@@ -61,7 +62,6 @@
 
 # Cloudflare-specific settings
 #CF_TTL=120                      # TTL for DNS records (seconds)
-#CF_PROXY=false                  # Enable Cloudflare proxy for records (true/false)
 
 # =============================================================================
 # ADVANCED SETTINGS (rarely need to change)
@@ -69,6 +69,7 @@
 # File paths for certificates and keys
 # Override only if you need custom file locations
 #ACCOUNTKEY="esxi_account.key"
+#ACCOUNTKEY="$CONFIG_DIR/esxi_account.key"  # Keep it next to this file, so it survives reboots
 #KEY="esxi.key"
 #CSR="esxi.csr"
 #CRT="esxi.crt"

@@ -16,15 +16,13 @@ dns_cloudflare_info() {
     echo ""
     echo "Optional Settings:"
     echo "  CF_TTL           - TTL for DNS records (default: 120)"
-    echo "  CF_PROXY         - Enable Cloudflare proxy (default: false)"
 }
 
 # Cloudflare API endpoints
-CF_API_BASE="https://api.cloudflare.com/client/v4"
+CF_API_BASE="${CF_API_BASE:-https://api.cloudflare.com/client/v4}"
 
 # Default settings
 CF_TTL=${CF_TTL:-120}
-CF_PROXY=${CF_PROXY:-false}
 
 # Authentication setup
 _cf_setup_auth() {
@@ -98,6 +96,8 @@ Content-Type: application/json"
     done
 
     dns_log_error "Could not find Cloudflare zone for domain: $base_domain"
+    error_msg=$(dns_json_get "$zone_response" "errors.0.message")
+    [ -n "$error_msg" ] && dns_log_error "Cloudflare API error: $error_msg"
     return 1
 }
 
@@ -176,7 +176,7 @@ dns_cloudflare_add() {
     fi
 
     # Create new TXT record
-    record_data="{\n        \"type\": \"TXT\",\n        \"name\": \"$record_name\",\n        \"content\": \"$txt_value\",\n        \"ttl\": $CF_TTL,\n        \"proxied\": $CF_PROXY\n    }"
+    record_data="{\"type\": \"TXT\", \"name\": \"$record_name\", \"content\": \"$txt_value\", \"ttl\": $CF_TTL}"
 
     dns_log_debug "[CF] Creating new TXT record: $record_data"
     create_response=""
@@ -240,8 +240,7 @@ dns_cloudflare_rm() {
         zone_id=$(_cf_get_zone_id "$base_domain")
         if [ -z "$zone_id" ]; then
             dns_log_warn "Could not find zone ID for cleanup"
-            rm -f "$record_file" "$zone_file"
-            return 0
+            return 1
         fi
     fi
 
@@ -252,20 +251,19 @@ dns_cloudflare_rm() {
     if [ -n "$record_id" ] && [ "$record_id" != "null" ]; then
         dns_log_debug "Deleting Cloudflare record ID: $record_id"
 
-        delete_response=""
-        if [ -n "$CF_EMAIL_HEADER" ]; then
-            delete_response=$(dns_http_delete "$CF_API_BASE/zones/$zone_id/dns_records/$record_id" "$CF_AUTH_HEADER" "$CF_EMAIL_HEADER" "Content-Type: application/json")
-        else
-            delete_response=$(dns_http_delete "$CF_API_BASE/zones/$zone_id/dns_records/$record_id" "$CF_AUTH_HEADER" "Content-Type: application/json")
-        fi
+        headers="$CF_AUTH_HEADER"
+        [ -n "$CF_EMAIL_HEADER" ] && headers="$headers
+$CF_EMAIL_HEADER"
+        delete_response=$(dns_http_delete "$CF_API_BASE/zones/$zone_id/dns_records/$record_id" "$headers")
 
         success=$(dns_json_get "$delete_response" "success")
 
-        if [ "$success" = "true" ]; then
+        if [ "$success" = "True" ] || [ "$success" = "true" ]; then
             dns_log_info "Deleted Cloudflare TXT record"
         else
             error_msg=$(dns_json_get "$delete_response" "errors.0.message")
             dns_log_warn "Failed to delete Cloudflare TXT record: $error_msg"
+            return 1
         fi
     else
         dns_log_warn "No record ID found for cleanup (record may have already been deleted)"
